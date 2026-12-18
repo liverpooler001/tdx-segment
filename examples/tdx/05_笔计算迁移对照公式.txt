@@ -1,5 +1,5 @@
 { 笔计算迁移对照：同一图表、同一历史范围比较旧公式与新 DLL。
-  绑定第1槽。须使用 rc.2 或更新 DLL。输出为0才表示当前窗口没有差异。
+  绑定第1槽。仅供研究，函数 10 和 11 的结果可能与宿主不同。输出为0才表示当前窗口没有差异。
   本公式保留旧笔公式用于核对，不用作常规主图。
 }
 CLG:=MA(C,5);
@@ -90,4 +90,4 @@ CLPROBENEW:=TDXDLL1(99,CLNEWEVT,H,L);
 正式段差异:COUNT(CLSEGOLD!=CLSEGNEW,0),NODRAW;
 实验段差异:COUNT(CLRECOLD!=CLRECNEW,0),NODRAW;
 接线差异:COUNT(CLPROBEOLD!=CLPROBENEW,0),NODRAW;
-DRAWTEXT_FIX(ISLASTBAR,0,0,0,'请查看顶差异、底差异、笔差异、上下文差异、加载错误，及三项段差异均应为0'),COLORWHITE;
+DRAWTEXT_FIX(ISLASTBAR,0,0,0,'迁移实验，非零表示差异，请用02查看正式主图'),COLORWHITE;

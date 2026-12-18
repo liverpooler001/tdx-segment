@@ -25,6 +25,7 @@ def render_manual(markdown: str) -> str:
     output: list[str] = []
     paragraph: list[str] = []
     in_list = False
+    in_numbered = False
     in_table = False
 
     def flush() -> None:
@@ -36,6 +37,10 @@ def render_manual(markdown: str) -> str:
         line = raw.strip()
         if line.startswith("```"):
             raise ValueError("The user manual does not support fenced developer commands")
+        numbered = re.match(r"^\d+\. (.+)$", line)
+        if in_numbered and not numbered:
+            output.append("</ol>")
+            in_numbered = False
         if in_list and not line.startswith("- "):
             output.append("</ul>")
             in_list = False
@@ -65,6 +70,12 @@ def render_manual(markdown: str) -> str:
                 in_table = True
             else:
                 output.append("<tr>" + "".join("<td>" + inline(cell) + "</td>" for cell in cells) + "</tr>")
+        elif numbered:
+            flush()
+            if not in_numbered:
+                output.append("<ol>")
+                in_numbered = True
+            output.append("<li>" + inline(numbered[1]) + "</li>")
         elif line.startswith("- "):
             flush()
             if not in_list:
@@ -78,6 +89,8 @@ def render_manual(markdown: str) -> str:
         output.append("</ul>")
     if in_table:
         output.append("</tbody></table></div>")
+    if in_numbered:
+        output.append("</ol>")
     body = "\n".join(output)
     return """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -87,7 +100,7 @@ def render_manual(markdown: str) -> str:
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:#edf2f7;color:var(--ink);font:16px/1.85 "Microsoft YaHei","PingFang SC",sans-serif}
 main{max-width:1040px;margin:36px auto;padding:42px 54px;background:white;border:1px solid #dfe6ee;border-radius:22px;box-shadow:0 12px 42px #2030490c}
 h1{font-size:34px;letter-spacing:1px;line-height:1.4;margin:8px 0 14px}h2{font-size:25px;margin:42px 0 18px;padding-bottom:10px;border-bottom:1px solid #dfe6ee}h3{font-size:20px;margin-top:30px}
-p{margin:15px 0}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}img{display:block;width:100%;height:auto;margin:24px auto;border-radius:12px}
+p{margin:15px 0}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}img{display:block;max-width:100%;height:auto;margin:24px auto;border-radius:12px}
 code{font:0.9em Consolas,monospace;background:#eef3f7;border-radius:5px;padding:3px 6px;overflow-wrap:anywhere}strong{font-weight:650}
 .badge{display:inline-block;padding:2px 12px;margin:0 4px;border:1px solid #cfe5dd;border-radius:20px;background:#f0f8f4;color:#316f60;font-size:13px}
 .table-scroll{overflow:auto}table{border-collapse:collapse;width:100%;margin:20px 0;font-size:15px}th{text-align:left;background:#f0f5f8}th,td{padding:12px 16px;border:1px solid #dfe6ee}
@@ -95,3 +108,43 @@ details{margin:24px 0;border:1px solid #dfe6ee;border-radius:12px;padding:14px 2
 @media(max-width:700px){main{margin:0;border:0;border-radius:0;padding:26px 20px}h1{font-size:28px}h2{font-size:23px}th,td{padding:10px}body{font-size:15px}}
 @media print{body{background:white}main{margin:0;border:0;box-shadow:none;padding:0}details{break-inside:avoid}h2,h3{break-after:avoid}}
 </style></head><body><main>""" + body + "</main></body></html>\n"
+
+def with_slot_picker(page: str, formula: str) -> str:
+    """Generate a local, read-only copy of the actual packaged formula."""
+    if formula.count("TDXDLL1(") != 1:
+        raise ValueError("Check formal DLL calls before generating the selector")
+    choices = "".join(f'<option value="{i}">第 {i} 号</option>' for i in range(1, 11))
+    picker = r"""<section style="padding:20px;background:#ebf6f0;border-radius:10px">
+<label>我绑定的是 <select id="slot">CHOICES</select></label>
+<button type="button" id="copy" style="padding:9px 16px;margin:8px;background:#186055;border:0;border-radius:6px;color:white">复制 02 主图公式</button>
+<span role="status" id="status">请先核对号码</span>
+<textarea aria-label="02 主图公式" readonly id="formula" rows="4" style="display:block;width:100%">FORMULA</textarea>
+</section>
+<script>
+const code = document.getElementById("formula");
+const slot = document.getElementById("slot");
+const info = document.getElementById("status");
+const original = code.value;
+function updateFormula() {
+  code.value = original.replace(/TDXDLL1\(/g, "TDXDLL" + slot.value + "(");
+  info.textContent = "已选第 " + slot.value + " 号";
+}
+slot.addEventListener("change", updateFormula);
+document.getElementById("copy").addEventListener("click", async () => {
+  updateFormula();
+  code.select();
+  try {
+    await navigator.clipboard.writeText(code.value);
+    info.textContent = "复制成功，请在通达信粘贴";
+  } catch {
+    code.focus();
+    code.select();
+    info.textContent = "已选中，请按 Ctrl + C 复制";
+  }
+});
+updateFormula();
+</script>""".replace("CHOICES", choices).replace("FORMULA", html.escape(formula))
+    needle = "四、新建主图公式</h2>"
+    if page.count(needle) != 1:
+        raise ValueError("Missing installation section")
+    return page.replace(needle, needle + picker)

@@ -10,8 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = {"CMakeLists.txt", "VERSION", "LICENSE", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", ".gitignore", ".gitattributes", "docs/assets/overview.svg"}
 ROOT_FILES.update({"README.DEV.md", "tests/fixtures/legacy_pen_formula.txt"})
 ROOT_FILES.update("docs/assets/" + name for name in (
-    "hero.svg", "case-overview.svg", "case-first-pending.svg", "case-second-pending.svg",
-    "install-01.svg", "install-02.svg", "install-03.svg"))
+    "case-overview.svg", "case-first-pending.svg", "case-second-pending.svg",
+    "manager.jpg", "empty.jpg", "success.jpg", "formal-editor.jpg", "passed.jpg", "keyboard.jpg",
+    "daily.jpg", "minute.jpg", "probe.jpg", "stroke.jpg", "kline.svg", "features.svg", "install-01.svg"))
 SUFFIXES = {"src": {".cpp", ".hpp"}, "include": {".hpp"}, "compat": {".h"}, "reference": {".py"}, "tests": {".cpp", ".py"}, "scripts": {".ps1", ".py"}, "docs": {".md"}, "examples": {".txt"}, ".github": {".yml"}}
 
 
@@ -26,7 +27,21 @@ def check() -> list[str]:
         rel = path.relative_to(ROOT)
         if rel.as_posix() not in ROOT_FILES and path.suffix not in SUFFIXES.get(rel.parts[0], set()):
             errors.append(f"File outside public allowlist: {rel.as_posix()}")
+        if path.suffix == ".jpg":
+            data = path.read_bytes()
+            if not (data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")) or b"Exif\0" in data:
+                errors.append(f"Invalid JPEG or unexpected EXIF: {rel}")
+            continue
         text = path.read_text(encoding="utf-8")
+        if rel.parts[:2] == ("examples", "tdx"):
+            original = (ROOT / "tests/fixtures/legacy_pen_formula.txt").read_text(encoding="utf-8").strip()
+            if original not in text:
+                errors.append(f"Original host pen formula changed: {rel}")
+            if not path.name.startswith("05_"):
+                expected = "99" if path.name.startswith("01_") else "1"
+                calls = re.findall(r"TDXDLL\d+\([^)]*\)", re.sub(r"\{[^}]*\}", "", text))
+                if calls != [f"TDXDLL1({expected},CLPENEVENT,H,L)"]:
+                    errors.append(f"Unexpected production DLL calls: {rel}")
         if re.search(r"[A-Za-z]:[\\/]Users[\\/][^\s]+", text):
             errors.append(f"Personal absolute path: {rel.as_posix()}")
         if path.suffix == ".py":
