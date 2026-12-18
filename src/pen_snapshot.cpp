@@ -53,7 +53,9 @@ struct Extrema {
     Extrema result{pen.low(), pen.high()};
     if (pen.has_price_path()) {
         for (std::int32_t bar = pen.start.bar; bar <= pen.end.bar; ++bar) {
-            const PriceBar value = pen.price_bar_at(bar);
+            const auto& source = (*pen.price_store)[static_cast<std::size_t>(bar)];
+            const PriceBar value = pen.mirrored_prices
+                ? PriceBar{bar, -source.low, -source.high} : source;
             result.low = std::min(result.low, value.low);
             result.high = std::max(result.high, value.high);
         }

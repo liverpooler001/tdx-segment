@@ -1,5 +1,6 @@
 #include "segment_evaluator.hpp"
 #include "feature_sequences.hpp"
+#include "pre_turn_eligibility.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -91,6 +92,7 @@ struct EvaluationContext {
     AuditEvaluation audit_evaluation{};
     EvaluationMetrics* metrics{};
     std::optional<ReactionRequest> reaction_request;
+    bool preserve_gap_anchor{};
 };
 
 // A child request suspends precisely this candidate and reaction event. The
@@ -104,6 +106,7 @@ struct TrendAContinuation {
 
 struct CandidateContinuation {
     TurnAttempt attempt;
+    bool pre_turn_qualified{};
     bool branch_selected{};
     std::optional<TrendAContinuation> trend;
 };
@@ -258,15 +261,9 @@ void Require(bool condition, const char* message) {
         static_cast<std::size_t>(b_raw_index)
     );
     const Point candidate_endpoint = first_reverse_pen.start;
-    std::vector<FeatureElement> standardized;
-    // 第二个独立标准元素一出现，本候选必然冻结或失败；无需按完整后缀
-    // 预留容量。
-    standardized.reserve(2U);
-    AppendStandardizedFeature(
-        standardized,
-        raw_primary.feature_at(static_cast<std::size_t>(b_raw_index)),
-        Direction::Down
-    );
+    // The first independent right element ends this search. Until then,
+    // containment can only update the single accumulator B.
+    auto b = raw_primary.feature_at(static_cast<std::size_t>(b_raw_index));
 
     for (
         std::int32_t right_end = b_raw_index + 2;
@@ -283,17 +280,11 @@ void Require(bool condition, const char* message) {
             return std::nullopt;
         }
 
-        AppendStandardizedFeature(
-            standardized,
-            raw_primary.feature_at(static_cast<std::size_t>(right_end - 1)),
-            Direction::Down
-        );
-        if (standardized.size() < 2U) {
+        const auto c = PenToFeature(newest_down_pen);
+        if (HasContainment(b, c)) {
+            b = MergeContainedElements(b, c, Direction::Down);
             continue;
         }
-
-        const FeatureElement& b = standardized[0];
-        const FeatureElement& c = standardized[1];
         if (!IsPrimaryTopFractal(a, b, c)) {
             return std::nullopt;
         }
@@ -678,7 +669,31 @@ private:
     SecondaryHighestHighTracker highest_high_tracker_;
 };
 
+// 新高 U 吞并了 B2 时，标准 C2 可能仍完全落在 U 内。
+// 此时按原始笔顺序等高点重新抬升，或先破 U 起点而接续到 U.end。
+[[nodiscard]] CandidateDecision ResolveContainedRightElement(
+    const CandidateTop& candidate,
+    const SecondaryPrefixSnapshot& bottom,
+    const AlternatingFeatureSource& source,
+    std::size_t count,
+    const Pen& innovation
+) {
+    double previous_high = source.pen_at(count - 1U).end.price;
+    for (std::size_t i = count; i < source.size(); ++i) {
+        const Pen pen = source.pen_at(i);
+        if (pen.start.price < innovation.start.price - kPriceEpsilon) {
+            return RejectFromSecondaryRawInnovation(candidate, innovation, pen);
+        }
+        if (pen.end.price > previous_high + kPriceEpsilon) {
+            return ConfirmFromSecondaryBottom(candidate, bottom, pen);
+        }
+        previous_high = pen.end.price;
+    }
+    return CandidateDecision{CandidateStatus::Pending};
+}
+
 [[nodiscard]] CandidateDecision JudgeSecondarySequence(
+    double segment_start_price,
     const CandidateTop& candidate,
     const PenRange& pens
 ) {
@@ -723,6 +738,14 @@ private:
         );
 
         if (snapshot.completed_bottom) {
+            if (innovation_wait) {
+                const Pen innovation = pens[innovation_wait->triggering_pen_position];
+                if (innovation.start.price >= segment_start_price - kPriceEpsilon
+                    && latest_pen.end.price <= innovation.end.price + kPriceEpsilon) {
+                    return ResolveContainedRightElement(
+                        candidate, snapshot, raw_secondary, prefix_length, innovation);
+                }
+            }
             return ConfirmFromSecondaryBottom(
                 candidate,
                 snapshot,
@@ -744,6 +767,16 @@ private:
                 "A qualified secondary innovation produced an independent C2 "
                 "without completing its bottom fractal."
             );
+        }
+
+        // 左侧包含可能把局部 A2 合入更早元素。仅在尚未进入新高等待时
+        // 补查连续三根原始元素，仍需高低点四项严格比较。
+        if (prefix_length >= 3U && IsSecondaryBottomFractal(
+                raw_secondary.feature_at(prefix_length - 3U),
+                raw_secondary.feature_at(prefix_length - 2U),
+                PenToFeature(latest_pen))) {
+            return ConfirmFromSecondaryBottom(
+                candidate, SecondaryPrefixSnapshot{true}, latest_pen);
         }
 
         // 固定 U.start 只属于原始创新高分支。普通未创新高前缀即使
@@ -803,10 +836,11 @@ template <typename Candidate>
 [[nodiscard]] std::optional<TrendAPattern> FindTrendAPattern(
     const Candidate& candidate,
     const PenRange& pens,
-    std::int32_t segment_start_position,
-    bool first_pen_already_exceeded,
-    bool three_pen_progress_seen
+    bool pre_turn_qualified
 ) {
+    if (!pre_turn_qualified) {
+        return std::nullopt;
+    }
     const FeatureElement* left_a = CandidateLeftA(candidate);
     if (left_a == nullptr) {
         return std::nullopt;
@@ -818,22 +852,9 @@ template <typename Candidate>
     ) {
         return std::nullopt;
     }
-    const std::int32_t pre_t_pen_count = q1_position - segment_start_position;
-    if (segment_start_position < 0 || pre_t_pen_count < 3 || pre_t_pen_count % 2 != 1) {
-        return std::nullopt;
-    }
     if (!PointsEqual(
         pens[static_cast<std::size_t>(q1_position - 1)].end, candidate.endpoint
     )) {
-        return std::nullopt;
-    }
-    // Only a three-pen prefix reuses strict initialization. Longer prefixes
-    // accept a first-pen breakthrough OR any qualifying local triple through T.
-    if (pre_t_pen_count == 3) {
-        if (!ThreePensMeetStrictInitialProgress(pens, segment_start_position, Direction::Up)) {
-            return std::nullopt;
-        }
-    } else if (!first_pen_already_exceeded && !three_pen_progress_seen) {
         return std::nullopt;
     }
     const Pen& q1 = pens[static_cast<std::size_t>(q1_position)];
@@ -1057,9 +1078,7 @@ template <typename Candidate>
     const HypotheticalTurn& turn,
     const PenRange& pens,
     const std::optional<std::int32_t>& pre_top_new_high_pen_position,
-    std::int32_t segment_start_position,
-    bool first_pen_already_exceeded,
-    bool three_pen_progress_seen,
+    bool pre_turn_qualified,
     CandidateContinuation& continuation,
     EvaluationContext& context
 ) {
@@ -1079,8 +1098,7 @@ template <typename Candidate>
         pre_top_new_high_pen = &*pre_top_new_high_value;
     }
     if (!continuation.branch_selected) {
-        const auto trend_a = FindTrendAPattern(turn, pens, segment_start_position,
-            first_pen_already_exceeded, three_pen_progress_seen);
+        const auto trend_a = FindTrendAPattern(turn, pens, pre_turn_qualified);
         if (trend_a.has_value() && (pre_top_new_high_pen == nullptr
                 || trend_a->entered_at().bar <= pre_top_new_high_pen->start.bar)) {
             continuation.trend = TrendAContinuation{*trend_a,
@@ -1127,14 +1145,12 @@ template <typename Candidate>
     const CandidateTop& candidate,
     const PenRange& pens,
     std::int32_t segment_start_position,
-    bool first_pen_already_exceeded,
-    bool three_pen_progress_seen,
+    bool pre_turn_qualified,
     CandidateContinuation& continuation,
     EvaluationContext& context
 ) {
     if (!continuation.branch_selected) {
-        const auto trend_a = FindTrendAPattern(candidate, pens, segment_start_position,
-            first_pen_already_exceeded, three_pen_progress_seen);
+        const auto trend_a = FindTrendAPattern(candidate, pens, pre_turn_qualified);
         if (trend_a.has_value()) {
             Require(trend_a->entered_at().bar < candidate.available_at.bar,
                 "A valid Trend-A seed must enter before A-B-C is available.");
@@ -1155,7 +1171,23 @@ template <typename Candidate>
         IntervalGap(candidate.a, candidate.b),
         "A/B must either overlap or have a strict feature-sequence gap."
     );
-    const auto decision = JudgeSecondarySequence(candidate, pens);
+    // 标准 A/B 有缺口时保留两种已发生的原始破坏证据。判定要等
+    // C 完整可见，不能把合并后的 B.low 当成第一反向笔的真实低点。
+    const Pen first = pens[segment_start_position];
+    const Pen reverse = pens[candidate.first_reverse_pen_position];
+    const bool crossed_start = candidate.a.low > first.start.price + kPriceEpsilon
+        && candidate.c.low < first.start.price - kPriceEpsilon;
+    const bool crossed_first = reverse.end.price < candidate.a.high - kPriceEpsilon
+        && candidate.c.low < first.end.price - kPriceEpsilon;
+    CandidateDecision decision;
+    if (crossed_start || crossed_first) {
+        decision.status = CandidateStatus::Confirmed;
+        decision.endpoint = candidate.endpoint;
+        decision.confirmed_at = candidate.available_at;
+        decision.end_case = EndCase::Case2WithGap;
+    } else {
+        decision = JudgeSecondarySequence(first.start.price, candidate, pens);
+    }
     if (context.audit_sink != nullptr) {
         context.audit_sink->OnSecondaryDecision(context.audit_evaluation, SecondaryAuditDecision{
             pens[static_cast<std::size_t>(segment_start_position)].start.bar,
@@ -1237,8 +1269,7 @@ struct EvaluationFrame {
     std::vector<Point> explicitly_rejected_ts;
     std::vector<Point> unresolved_successor_ts;
     std::optional<std::int32_t> previous_turn_bar;
-    bool first_pen_already_exceeded{};
-    bool three_pen_progress_seen{};
+    std::optional<PreTurnEligibility> pre_turn_eligibility;
     std::int32_t b_raw_index{1};
     std::int32_t last_prepared_candidate{};
     std::optional<CandidateContinuation> current_candidate;
@@ -1287,6 +1318,8 @@ struct FrameStep {
         }
         frame.raw_primary.emplace(pens, start_pos + 1, Direction::Down);
         frame.primary_left.emplace();
+        frame.pre_turn_eligibility.emplace(
+            pens, start_pos, Direction::Up, PreTurnEndpoint::FollowingPenStart);
         frame.initialized = true;
     }
     const AlternatingFeatureSource& raw_primary = *frame.raw_primary;
@@ -1294,8 +1327,6 @@ struct FrameStep {
     auto& explicitly_rejected_ts = frame.explicitly_rejected_ts;
     auto& unresolved_successor_ts = frame.unresolved_successor_ts;
     auto& previous_turn_bar = frame.previous_turn_bar;
-    auto& first_pen_already_exceeded = frame.first_pen_already_exceeded;
-    auto& three_pen_progress_seen = frame.three_pen_progress_seen;
     // 候选必须按时间逐个作出结论；一旦确认或待定，任何更晚候选都
     // 不再可见。因此这里只增量维护左侧标准序列，并在轮到当前边界时
     // 按 SPEC-034 查询普通最近 / 特殊最高 A，再构造右侧证据。尚未抵达的 T-prime
@@ -1319,7 +1350,8 @@ struct FrameStep {
             );
             const FeatureElement* a = primary_left.CurrentA(
                 first_reverse_pen.start.price,
-                first_reverse_pen
+                first_reverse_pen,
+                context.preserve_gap_anchor && !frame.cache_key
             );
             const HypotheticalTurn turn{
                 first_reverse_pen.start,
@@ -1329,18 +1361,9 @@ struct FrameStep {
                 first_reverse_pen.position,
             };
             // Include this T's preceding up pen, before any floor/filter skips.
-            first_pen_already_exceeded = first_pen_already_exceeded
-                || first_reverse_pen.start.price
-                    > pens[static_cast<std::size_t>(start_pos)].high() + kPriceEpsilon;
-            const std::int32_t local_start = first_reverse_pen.position - 3;
-            if (local_start >= start_pos && ThreePensDefineSegment(pens, local_start, Direction::Up)) {
-                const Pen& first = pens[static_cast<std::size_t>(local_start)];
-                const Pen& second = pens[static_cast<std::size_t>(local_start + 1)];
-                const Pen& third = pens[static_cast<std::size_t>(local_start + 2)];
-                three_pen_progress_seen = three_pen_progress_seen
-                    || (second.end.price >= first.start.price - kPriceEpsilon
-                        && third.end.price > first.end.price + kPriceEpsilon);
-            }
+            const bool pre_turn_qualified = frame.pre_turn_eligibility->QualifiesThrough(
+                first_reverse_pen.position
+            );
             if (previous_turn_bar.has_value()) {
                 Require(
                     *previous_turn_bar < turn.endpoint.bar,
@@ -1427,7 +1450,8 @@ struct FrameStep {
                 a
             );
 
-            frame.current_candidate = CandidateContinuation{std::move(attempt), false, std::nullopt};
+            frame.current_candidate = CandidateContinuation{
+                std::move(attempt), pre_turn_qualified, false, std::nullopt};
         }
         CandidateContinuation& continuation = *frame.current_candidate;
         const TurnAttempt& attempt = continuation.attempt;
@@ -1439,8 +1463,7 @@ struct FrameStep {
                 *attempt.primary_top,
                 pens,
                 start_pos,
-                first_pen_already_exceeded,
-                three_pen_progress_seen,
+                continuation.pre_turn_qualified,
                 continuation,
                 context
             );
@@ -1449,9 +1472,7 @@ struct FrameStep {
                 turn,
                 pens,
                 attempt.pre_top_new_high_pen_position,
-                start_pos,
-                first_pen_already_exceeded,
-                three_pen_progress_seen,
+                continuation.pre_turn_qualified,
                 continuation,
                 context
             );
@@ -1691,12 +1712,14 @@ struct FrameStep {
     const std::optional<Point>& candidate_t_not_before,
     AuditSink* audit_sink = nullptr,
     AuditRole audit_role = AuditRole::Formal,
-    EvaluationMetrics* metrics = nullptr
+    EvaluationMetrics* metrics = nullptr,
+    bool preserve_gap_anchor = false
 ) {
     EvaluationContext context;
     context.audit_sink = audit_sink;
     context.root_role = audit_role;
     context.metrics = metrics;
+    context.preserve_gap_anchor = preserve_gap_anchor;
     if (direction == Direction::Up) {
         return EvaluateCanonicalWithExplicitStack(
             pens,
@@ -1727,12 +1750,13 @@ struct FrameStep {
 SegmentResult EvaluateOneSegment(
     const PenRange& pens, std::int32_t start_pos, Direction direction,
     const std::optional<Point>& candidate_t_not_before,
-    AuditSink* audit_sink, AuditRole audit_role, EvaluationMetrics* metrics
+    AuditSink* audit_sink, AuditRole audit_role, EvaluationMetrics* metrics,
+    bool preserve_gap_anchor
 ) {
     if (metrics != nullptr) { *metrics = EvaluationMetrics{}; }
     const PenRange mirrored = pens.Mirrored();
     return JudgeOneSegment(pens, &mirrored, start_pos, direction,
-                           candidate_t_not_before, audit_sink, audit_role, metrics);
+                           candidate_t_not_before, audit_sink, audit_role, metrics, preserve_gap_anchor);
 }
 
 }  // namespace tdx_segment::detail

@@ -26,7 +26,8 @@ struct EvaluationMetrics {
     const std::optional<Point>& candidate_t_not_before,
     AuditSink* audit_sink = nullptr,
     AuditRole audit_role = AuditRole::Formal,
-    EvaluationMetrics* metrics = nullptr
+    EvaluationMetrics* metrics = nullptr,
+    bool preserve_gap_anchor = false
 );
 
 }  // namespace tdx_segment::detail

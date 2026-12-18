@@ -21,7 +21,7 @@ EXPECTED_TESTS = {
     "many_short_segments_performance_regression", "python_cpp_reference_crosscheck",
     "python_cpp_audit_crosscheck", "window_growth_performance_regression",
     "audit_seam_selftest", "pen_range_selftest", "evaluation_continuation_selftest",
-    "pen_formula_selftest", "pen_formula_dll_crosscheck",
+    "pen_formula_selftest", "pen_formula_dll_crosscheck", "prefix_cache_selftest", "pre_turn_eligibility_selftest",
 }
 
 
@@ -74,7 +74,7 @@ def main() -> int:
     commit = git("rev-parse", "HEAD")
     if git("status", "--porcelain", "--untracked-files=all"):
         raise RuntimeError("Validate a clean source commit")
-    report = {"schema": "tdx-segment-release-validation-v1", "version": (ROOT / "VERSION").read_text().strip(), "source_commit": commit, "seed": args.seed, "random_groups": args.random_cases, "passed": False, "architectures": {}, "remote_ci": "not_run", "client_manual_validation": "not_run", "historical_full_final_gate": False, "historical_algorithm_99_percent_gate": "not_achieved"}
+    report = {"schema": "tdx-segment-release-validation-v1", "version": (ROOT / "VERSION").read_text().strip(), "source_commit": commit, "seed": args.seed, "random_groups": args.random_cases, "passed": False, "architectures": {}, "remote_ci": "not_run", "client_manual_validation": "not_run", "historical_full_final_gate": False, "historical_algorithm_99_percent_gate": "separate_replay_required"}
     started = time.perf_counter()
     try:
         reference_path = ROOT / "reference" / "segment_reference.py"

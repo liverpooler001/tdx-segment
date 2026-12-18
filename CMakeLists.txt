@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(TDXSegment VERSION 0.1.0 LANGUAGES CXX)
-set(TDX_RELEASE_VERSION "0.1.0-rc.2")
+project(TDXSegment VERSION 1.0.0 LANGUAGES CXX)
+set(TDX_RELEASE_VERSION "1.0.0")
 
 if(NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "TDXSegment must be built on Windows with MSVC.")
@@ -56,6 +56,7 @@ add_library(tdx_segment_core STATIC
     src/segment_evaluator.cpp
     src/long_stall_recovery.cpp
     src/pen_formula.cpp
+    src/pre_turn_eligibility.cpp
 )
 target_include_directories(
     tdx_segment_core
@@ -85,6 +86,11 @@ set_target_properties(TDXSegment PROPERTIES
 target_link_options(TDXSegment PRIVATE "/EXPORT:RegisterTdxFunc")
 
 include(CTest)
+# Keep IEEE comparisons and the generic x86/x64 baseline. Inline hot
+# PenRange access and eliminate temporary aggregate copies across units.
+set_property(TARGET tdx_segment_core TDXSegment PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+target_compile_options(tdx_segment_core PRIVATE "$<$<CONFIG:Release>:/Ob3>")
+
 if(BUILD_TESTING)
 
 add_executable(tdx_vendor_abi_layout_selftest
@@ -304,6 +310,18 @@ target_include_directories(tdx_evaluation_continuation_selftest PRIVATE
 )
 tdx_enable_strict_warnings(tdx_evaluation_continuation_selftest)
 add_test(NAME evaluation_continuation_selftest COMMAND tdx_evaluation_continuation_selftest)
+
+add_executable(tdx_pre_turn_eligibility_selftest tests/tdx_pre_turn_eligibility_selftest.cpp)
+target_link_libraries(tdx_pre_turn_eligibility_selftest PRIVATE tdx_segment_core)
+target_include_directories(tdx_pre_turn_eligibility_selftest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+tdx_enable_strict_warnings(tdx_pre_turn_eligibility_selftest)
+add_test(NAME pre_turn_eligibility_selftest COMMAND tdx_pre_turn_eligibility_selftest)
+
+add_executable(tdx_cache_selftest tests/tdx_cache_selftest.cpp)
+target_link_libraries(tdx_cache_selftest PRIVATE tdx_segment_core)
+target_include_directories(tdx_cache_selftest PRIVATE "${TDX_VENDOR_INCLUDE_DIR}")
+tdx_enable_strict_warnings(tdx_cache_selftest)
+add_test(NAME prefix_cache_selftest COMMAND tdx_cache_selftest "$<TARGET_FILE:TDXSegment>")
 
 add_executable(tdx_dll_runner tests/tdx_dll_runner.cpp)
 target_include_directories(tdx_dll_runner PRIVATE "${TDX_VENDOR_INCLUDE_DIR}")

@@ -61,6 +61,76 @@ void Require(bool condition, const char* message) {
     return match.position;
 }
 
+// 仅保护大跳空首笔原有的 A 选法。0.4 是本地历史对照的经验边界，
+// 不作为单笔成段条件，也不传入嵌套反应或托底影子段。
+[[nodiscard]] bool PreserveGapAnchor(const Pen& first, const SegmentResult& previous) {
+    if (!first.has_price_path()) {
+        return false;
+    }
+    const double limit = 0.4 * std::abs(previous.endpoint->price - previous.start.price);
+    PriceBar prior = first.price_bar_at(first.start.bar);
+    for (auto i = first.start.bar + 1; i <= first.end.bar; ++i) {
+        const PriceBar current = first.price_bar_at(i);
+        const double gap = first.direction == Direction::Up
+            ? current.low - prior.high : prior.low - current.high;
+        if (gap > limit + kPriceEpsilon) {
+            return true;
+        }
+        prior = current;
+    }
+    return false;
+}
+
+[[nodiscard]] SegmentResult EvaluateChainLeg(
+    const PenRange& view, std::int32_t start, Direction direction,
+    const std::optional<Point>& floor, bool preserve_gap_anchor, AuditSink* sink
+) {
+    if (!preserve_gap_anchor) {
+        return EvaluateOneSegment(view, start, direction, floor, sink);
+    }
+    // 首笔有大跳空时，先用原标准 A。反向突破本段起点得到确认后才允许
+    // 局部原始 A 参与；此时已经确认的标准结果优先，不能回填更早时钟。
+    const auto evaluate = [&](bool protect, AuditSink* audit) {
+        return EvaluateOneSegment(view, start, direction, floor, audit,
+                                  AuditRole::Formal, nullptr, protect);
+    };
+    const Point origin = view[start].start;
+    std::optional<Point> release;
+    const auto reverse = OppositeDirection(direction);
+    // 先越过起点，反弹仍未收回，再沿反向创出新极值，才解除保护。
+    for (auto i = start + 3; i < static_cast<std::int32_t>(view.size()); i += 2) {
+        const Point first = view[i - 2].end;
+        const Point rebound = view[i - 1].end;
+        const Point end = view[i].end;
+        if (HasStrictSegmentPriceDirection(reverse, origin, first)
+            && HasStrictSegmentPriceDirection(reverse, origin, rebound)
+            && HasStrictSegmentPriceDirection(reverse, first, end)) {
+            release = end;
+            break;
+        }
+    }
+    if (!release) {
+        return evaluate(true, sink);
+    }
+    SegmentResult selected = evaluate(true, nullptr);
+    bool protect = true;
+    if (!selected.confirmed_at || selected.confirmed_at->bar > release->bar) {
+        auto local = evaluate(false, nullptr);
+        if (local.confirmed_at &&
+            (!selected.confirmed_at || local.confirmed_at->bar < selected.confirmed_at->bar)) {
+            selected = std::move(local);
+            protect = false;
+        }
+    }
+    if (sink) {
+        selected = evaluate(protect, sink);
+    }
+    if (!protect && selected.confirmed_at->bar < release->bar) {
+        selected.confirmed_at = release;
+    }
+    return selected;
+}
+
 void ValidateAdjacentSegments(
     const SegmentResult& previous,
     const SegmentResult& current
@@ -181,6 +251,12 @@ void ValidateAlternatingChain(const std::vector<SegmentResult>& segments) {
     };
 
     for (std::size_t iteration = 0; iteration <= pens.size(); ++iteration) {
+        const bool preserve_gap_anchor = !chain.confirmed_segments.empty()
+            && PreserveGapAnchor(pens[current_start_pos], chain.confirmed_segments.back());
+        const auto evaluate = [&](const PenRange& view, std::int32_t start) {
+            return EvaluateChainLeg(view, start, direction, candidate_floor,
+                                    preserve_gap_anchor, audit_sink);
+        };
         SegmentResult normal;
         bool short_confirmed = false;
         if (policy.enabled) {
@@ -188,12 +264,11 @@ void ValidateAlternatingChain(const std::vector<SegmentResult>& segments) {
                                         current_start_pos + policy.length);
             const PenRange quick = pens.Subrange(static_cast<std::size_t>(current_start_pos),
                                                   static_cast<std::size_t>(bound));
-            normal = EvaluateOneSegment(quick, 0, direction, candidate_floor, audit_sink);
+            normal = evaluate(quick, 0);
             short_confirmed = normal.status == SegmentStatus::Confirmed;
         }
         if (!short_confirmed) {
-            normal = EvaluateOneSegment(pens, current_start_pos, direction,
-                                         candidate_floor, audit_sink);
+            normal = evaluate(pens, current_start_pos);
         }
         Require(normal.direction == direction,
                 "Single-segment result direction differs from requested direction.");

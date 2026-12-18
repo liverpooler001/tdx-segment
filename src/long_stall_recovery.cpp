@@ -1,6 +1,7 @@
 #include "long_stall_recovery.hpp"
 #include "segment_evaluator.hpp"
 #include "feature_sequences.hpp"
+#include "pre_turn_eligibility.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -137,8 +138,7 @@ private:
     std::vector<std::pair<std::int32_t, std::int32_t>> runs;
     std::vector<RecoveryMonitor> monitors(static_cast<std::size_t>(maximum + 1));
     std::vector<bool> qualified(static_cast<std::size_t>(maximum + 1), false);
-    bool breakthrough = false;
-    bool progress = false;
+    PreTurnEligibility eligibility(local, 0, direction);
     for (std::int32_t count = 1; count <= maximum; ++count) {
         const auto& pen = local[static_cast<std::size_t>(count - 1)];
         const double extreme = sign == 1.0 ? PenIntrinsicHigh(pen) : -PenIntrinsicLow(pen);
@@ -151,17 +151,7 @@ private:
         const auto visible = policy.last_pen_unfinished ? local[static_cast<std::size_t>(count)].end : pen.end;
         const auto stagnant = count - record;
         monitors[static_cast<std::size_t>(count)] = {stagnant, resident, visible};
-        if (count >= 3 && count % 2 == 1) {
-            breakthrough = breakthrough || sign * pen.end.price > sign * local.front().end.price + kPriceEpsilon;
-            const auto k = count - 3;
-            const auto& first = local[static_cast<std::size_t>(k)];
-            const auto& second = local[static_cast<std::size_t>(k + 1)];
-            progress = progress || (ThreePensDefineSegment(local, k, direction)
-                && sign * second.end.price >= sign * first.start.price - kPriceEpsilon
-                && sign * pen.end.price > sign * first.end.price + kPriceEpsilon);
-            qualified[static_cast<std::size_t>(count)] = count == 3
-                ? ThreePensMeetStrictInitialProgress(local, 0, direction) : breakthrough || progress;
-        }
+        qualified[static_cast<std::size_t>(count)] = eligibility.QualifiesThrough(count);
         const bool gate = count > policy.length && stagnant >= policy.stagnation && resident >= policy.residence
             && (!effective_floor.has_value() || visible.bar >= effective_floor->bar);
         if (gate && !run_start.has_value()) {

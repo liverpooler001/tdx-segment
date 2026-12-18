@@ -189,6 +189,7 @@ public:
         std::size_t changed_from
     ) {
         if (values.size() > leaf_capacity_) {
+            if (!leaf_capacity_) leaf_capacity_ = 1U;
             while (leaf_capacity_ < values.size()) {
                 leaf_capacity_ *= 2U;
             }
@@ -236,9 +237,9 @@ private:
         return -std::numeric_limits<double>::infinity();
     }
 
-    std::size_t leaf_capacity_{1U};
+    std::size_t leaf_capacity_{};
     std::size_t size_{};
-    std::vector<double> tree_ = std::vector<double>(2U, EmptyValue());
+    std::vector<double> tree_;
 };
 
 // SPEC-034：默认查询最近合格标准元素；完整未创新高形态才查询旧最高 A。
@@ -256,11 +257,23 @@ public:
     }
 
     void Append(const FeatureElement& current) {
-        const std::size_t changed_from = AppendStandardizedFeature(
+        if (standardized_.empty()) {
+            first_high_ = current.high;
+            peak_ = current.high;
+        }
+        peak_ = std::max(peak_, current.high);
+        last_raw_ = current;
+        std::size_t changed_from = AppendStandardizedFeature(
             standardized_,
             current,
             Direction::Down
         );
+        // Short sequences use one contiguous tail. Promote exactly once, then
+        // keep both indices current even if containment shrinks the prefix.
+        if (ordered_entries_.empty()) {
+            if (standardized_.size() <= 16U) return;
+            changed_from = 0;
+        }
         for (std::size_t index = changed_from;
              index < ordered_entries_.size(); ++index) {
             by_start_high_.erase(ordered_entries_[index]);
@@ -283,9 +296,15 @@ public:
 
     [[nodiscard]] const FeatureElement* CurrentA(
         double candidate_price,
-        const Pen& first_reverse_pen
+        const Pen& first_reverse_pen,
+        bool preserve_gap_anchor = false
     ) const {
         if (standardized_.empty()) {
+            return nullptr;
+        }
+        // 首笔极值一旦被突破，后续较低的局部顶不能越过已建立的段内高点。
+        const bool advanced = peak_ > first_high_ + kPriceEpsilon;
+        if (advanced && candidate_price < peak_ - kPriceEpsilon) {
             return nullptr;
         }
         const FeatureElement& nearest = standardized_.back();
@@ -295,7 +314,7 @@ public:
                 highest - standardized_.data()
             );
             if (
-                range_maximum_.Query(highest_index + 1U, standardized_.size())
+                SuffixMaximum(highest_index + 1U)
                     < highest->high - kPriceEpsilon
                 && candidate_price > highest->high + kPriceEpsilon
                 && IntervalOverlap(first_reverse_pen, *highest)
@@ -303,15 +322,41 @@ public:
                 return highest;
             }
         }
-        // 最近元素不合格仍保留 T；不能退回一个更早、更低的元素。
-        return nearest.high <= candidate_price + kPriceEpsilon ? &nearest : nullptr;
+        if (nearest.high <= candidate_price + kPriceEpsilon) {
+            return &nearest;
+        }
+        // 尚未突破首笔时，包含合并可能遮掉紧邻 T 的局部推进。
+        // 仅恢复相邻原始元素自身的区间和来源，不向前搜索更低的 A。
+        return !preserve_gap_anchor && !advanced && candidate_price > last_raw_.high + kPriceEpsilon
+            ? &last_raw_ : nullptr;
     }
 
 private:
+    double SuffixMaximum(std::size_t begin) const {
+        if (!ordered_entries_.empty()) return range_maximum_.Query(begin, standardized_.size());
+        double value = standardized_[begin].high;
+        for (auto i = begin + 1; i < standardized_.size(); ++i) {
+            value = std::max(value, standardized_[i].high);
+        }
+        return value;
+    }
+
     // BASIS-032：旧过滤、最高值及 EPS 并列选法原样保留在特例查询中。
     [[nodiscard]] const FeatureElement* HighestEligibleA(
         double candidate_price
     ) const {
+        if (ordered_entries_.empty()) {
+            const double limit = candidate_price + kPriceEpsilon;
+            double best = -std::numeric_limits<double>::infinity();
+            for (const auto& e : standardized_) {
+                if (e.high <= limit) best = std::max(best, e.high);
+            }
+            // EPS ties use the last occurrence relative to the true maximum.
+            for (auto it = standardized_.rbegin(); it != standardized_.rend(); ++it) {
+                if (it->high <= limit && it->high >= best - kPriceEpsilon) return &*it;
+            }
+            return nullptr;
+        }
         auto after_eligible = by_start_high_.upper_bound(
             candidate_price + kPriceEpsilon
         );
@@ -341,6 +386,9 @@ private:
     OrderedMap by_start_high_;
     std::vector<OrderedMap::iterator> ordered_entries_;
     PrefixRangeMaximum range_maximum_;
+    double first_high_{};
+    double peak_{};
+    FeatureElement last_raw_{};
 };
 
 }  // namespace tdx_segment::detail

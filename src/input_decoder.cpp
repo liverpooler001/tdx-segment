@@ -75,7 +75,7 @@ DecodeResult DecodePens(const TdxSeriesView& input) {
     std::vector<Pen> decoded_pens;
     all_price_bars.reserve(static_cast<std::size_t>(input.data_len));
     std::vector<Endpoint> endpoints;
-    endpoints.reserve(static_cast<std::size_t>(input.data_len));
+    endpoints.reserve(static_cast<std::size_t>(input.data_len) / 8U + 2U);
 
     for (std::int32_t bar = 0; bar < input.data_len; ++bar) {
         const float high = input.highs[bar];

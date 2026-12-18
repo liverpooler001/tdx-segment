@@ -292,8 +292,8 @@ class HypotheticalTurn:
 
     每一根可能成为旧向上线段末笔的向上笔终点，都先进入该对象；随后才判断：
     能否形成标准 A-B-C 顶分型，或是否只能由走势 A 特殊规则解决。即使
-    右侧尚无独立 C，也按 SPEC-034 从 B 左侧标准化结果选 A：普通取最近
-    合格元素，完整“3 没新高”才取原最高合格元素，供走势 A 检查 B.low<A.high。
+    右侧尚无独立 C，也从 B 左侧按统一规则选 A，包括包含遮挡时的紧邻
+    原始元素补查和完整“3 没新高”特例，供走势 A 检查 B.low<A.high。
     若暂时没有合格 A，
     T 仍保留在候选时序中，但不能形成 A-B-C 或进入走势 A。
     """
@@ -1117,7 +1117,7 @@ def _left_A_selection_at_boundary(
     b_raw_index: int,
     candidate_price: float,
 ) -> tuple[Optional[FeatureElement], str]:
-    """SPEC-034：普通最近 A；完整未创新高形态才保留原最高合格 A。
+    """突破首笔后按段内峰值过滤。未突破时允许检查合并前的紧邻原始 A。
 
     只读取 T 左侧标准序列和原始 B₀；不以未来标准 B/C 或最终分支决定 A。
     连续多个低顶和跨分支共用属于 BASIS-036 用户要求。
@@ -1131,6 +1131,10 @@ def _left_A_selection_at_boundary(
     if not left_elements:
         return None, "empty_left"
 
+    peak = max(element.high for element in left_elements)
+    advanced = peak > raw_primary[0].high + EPS
+    if advanced and candidate_price < peak - EPS:
+        return None, "below_established_peak"
     nearest = left_elements[-1]
     highest = _highest_eligible_left_A(left_elements, candidate_price)
     if highest is not None and highest is not nearest:
@@ -1147,6 +1151,9 @@ def _left_A_selection_at_boundary(
             return highest, "no_new_high_special"
 
     if nearest.high > candidate_price + EPS:
+        last_raw = raw_primary[b_raw_index - 1]
+        if not advanced and candidate_price > last_raw.high + EPS:
+            return last_raw, "local_raw_progress"
         return None, "nearest_above_T"
     return nearest, "nearest"
 
@@ -1280,6 +1287,7 @@ def find_first_later_primary_start_above_t(
 def find_hypothetical_turn_attempts(
     pens: Sequence[Pen],
     start_pos: int,
+    preserve_gap_anchor: bool = False,
 ) -> list[TurnAttempt]:
     """
     从早到晚列出所有值得检查的假设转折点。
@@ -1289,8 +1297,8 @@ def find_hypothetical_turn_attempts(
 
     标准 A-B-C 第一特征序列顶分型需要 B 右侧再出现 C；走势 A 则可能在没有标准候选
     时成立，所以两者必须分别保存。每个原始假设点先在 B 左侧完成标准化，
-    再按 SPEC-034 选择 A：普通只取最近合格标准元素，完整“3 没新高”
-    才用原最高合格选法；无合格 A 仍保留 T，不回退选取更早元素。
+    再按左侧峰值、最近标准元素及紧邻原始元素选择 A。完整“3 没新高”
+    才用原最高合格选法。无合格 A 仍保留 T，不回退选取更早元素。
     所得 A 供特殊分支严格检查 B.low<A.high。
     若标准候选成立前已有
     后续向下特征笔从高于 T 的位置开始，也保存最早该笔作为普通取消证据。
@@ -1310,6 +1318,8 @@ def find_hypothetical_turn_attempts(
             b_raw_index,
             candidate_endpoint.price,
         )
+        if preserve_gap_anchor and a_selection_reason == "local_raw_progress":
+            A, a_selection_reason = None, "large_gap_anchor"
         turn = HypotheticalTurn(
             endpoint=candidate_endpoint,
             boundary_b_raw_index=b_raw_index,
@@ -1847,7 +1857,7 @@ def judge_secondary_sequence(
         2. 记录当前原始笔终点是否严格高于候选 T；
         3. 对截至当前笔的完整前缀执行低低包含标准化；
         4. B2 固定为 C2 左邻，A2 从 B2 之前全部标准元素中取 high
-           最高者；若当前笔作为独立 C2 完成严格底分型，立即确认 T；
+           最高者。未进入等待时，标准底分型或连续原始严格底分型均可确认 T。
         5. 同一根原始笔既创新高又完成底分型时，仍以底分型确认优先；
         6. 当前原始笔未创新高时，只继续普通包含和底分型流程，不使用
            U.start 固定下界；
@@ -1858,7 +1868,8 @@ def judge_secondary_sequence(
            A2.low>B*.low；固定 U.start 并等待独立 C2；
         9. 等待中，后来原始笔若被 B* 包含就继续；起点严格低于
            U.start 时延续到原始 U.end；起点严格高于 U.start 且形成
-           独立 C2 时，C2.high>B*.high 自动成立，确认旧 T。
+           独立 C2 时通常确认旧 T。若 U 起点不低于本段起点且 C2 仍在 U 内，
+           则等后续原始高点重新抬升。期间若先跌破 U.start，延续到 U.end。
 
     固定 U.start 的约束只存在于第 7 至第 9 步的原始创新高分支。
     普通未创新高前缀即使起点持续降低，也不得据此否定 T。
@@ -1920,7 +1931,45 @@ def judge_secondary_sequence(
         # 包含标准化后先检查底分型。当前原始笔若既以真实终点创新高、
         # 又作为独立 C2 完成底分型，仍以底分型结论优先确认旧 T。
         bottom = snapshot.completed_bottom
+        if bottom is None and innovation_wait is None and prefix_length >= 3:
+            local = tuple(raw_prefix[-3:])
+            if is_secondary_bottom_fractal(*local):
+                trace.append("左侧包含遮蔽了相邻原始元素，连续三根原始笔满足严格底分型")
+                decision = _confirm_from_secondary_bottom(
+                    candidate, replace(snapshot, completed_bottom=local), trace)
+                decision.proof.update(
+                    secondary_A2_selected_by_global_high_before_B2=False,
+                    secondary_raw_bottom=True,
+                    latest_raw_up_pen_triggered_containment=(
+                        len(snapshot.current_element.source_pen_positions) > 1),
+                )
+                return decision
         if bottom is not None:
+            if innovation_wait is not None:
+                u = innovation_wait.triggering_pen
+                start = pens[candidate.segment_start_position].start
+                if u.start.price >= start.price - EPS and latest_pen.end.price <= u.end.price + EPS:
+                    trace.append("标准 C2 仍在原始新高笔 U 内，等待原始高点重新抬升")
+                    previous_high = latest_pen.end.price
+                    for later in up_pens[prefix_length:]:
+                        if later.start.price < u.start.price - EPS:
+                            return _reject_from_secondary_raw_innovation(
+                                candidate, u, innovation_wait.trigger_snapshot, later,
+                                "LATER_RAW_START_BELOW_U_START", trace,
+                                innovation_wait.left_anchor_A2, innovation_wait.qualified_B2)
+                        if later.end.price > previous_high + EPS:
+                            decision = _confirm_from_secondary_bottom(
+                                candidate, snapshot, trace + ["原始高点重新抬升"], innovation_wait)
+                            decision.confirmed_at = event_not_before(
+                                later.end, candidate.available_at, "contained_right_recovery")
+                            decision.proof["secondary_recovery_pen"] = later
+                            return decision
+                        previous_high = later.end.price
+                    return CandidateDecision(
+                        status=CandidateStatus.PENDING, endpoint=candidate.endpoint,
+                        trace=trace, proof={"secondary_innovation_wait": innovation_wait,
+                                            "contained_right": snapshot})
+
             trace.append(
                 f"到第 {latest_pen.position} 笔：包含处理后形成严格底分型；"
                 "A2 已从 B2 前全部标准元素中按最高 high 选定"
@@ -2739,7 +2788,22 @@ def judge_one_candidate(
         return case_1
 
     assert interval_gap(candidate.A, candidate.B), "A/B 应当非重叠即有缺口"
-    ordinary_case_2 = judge_secondary_sequence(candidate, pens)
+    first = pens[candidate.segment_start_position]
+    reverse = pens[candidate.first_reverse_pen_position]
+    crossed_start = (candidate.A.low > first.start.price + EPS
+                     and candidate.C.low < first.start.price - EPS)
+    crossed_first = (reverse.end.price < candidate.A.high - EPS
+                     and candidate.C.low < first.end.price - EPS)
+    if crossed_start or crossed_first:
+        ordinary_case_2 = CandidateDecision(
+            status=CandidateStatus.CONFIRMED, endpoint=candidate.endpoint,
+            confirmed_at=candidate.available_at, case_name=EndCase.CASE_2_WITH_GAP,
+            proof={"A": candidate.A, "B": candidate.B, "C": candidate.C,
+                   "A_B_gap": True, "crossed_start": crossed_start,
+                   "crossed_first": crossed_first, "first_reverse_raw_pen": reverse},
+            trace=["标准 A/B 有缺口，冻结 C 已证实原始破坏，确认 T"])
+    else:
+        ordinary_case_2 = judge_secondary_sequence(candidate, pens)
     ordinary_case_2.proof.setdefault(
         "trend_A_entry",
         trend_a_pattern.entered_at if trend_a_pattern is not None else None,
@@ -2847,6 +2911,7 @@ def _judge_canonical_up_segment(
     pens: Sequence[Pen],
     start_pos: int,
     candidate_t_not_before: Optional[Point] = None,
+    preserve_gap_anchor: bool = False,
 ) -> SegmentResult:
     """
     内部规范引擎：从一个已知向上线段起点出发，寻找唯一结构端点。
@@ -2927,7 +2992,7 @@ def _judge_canonical_up_segment(
         )
 
     segment_start = working_pens[start_pos].start
-    all_attempts = find_hypothetical_turn_attempts(working_pens, start_pos)
+    all_attempts = find_hypothetical_turn_attempts(working_pens, start_pos, preserve_gap_anchor)
     if candidate_t_not_before is None:
         time_eligible_attempts = all_attempts
     else:
@@ -3367,6 +3432,7 @@ def judge_one_segment_offline(
     start_pos: int,
     segment_direction: Direction,
     candidate_t_not_before: Optional[Point] = None,
+    preserve_gap_anchor: bool = False,
 ) -> SegmentResult:
     """
     对外双向单段入口。
@@ -3390,6 +3456,7 @@ def judge_one_segment_offline(
             pens,
             start_pos,
             candidate_t_not_before,
+            preserve_gap_anchor,
         )
 
     assert segment_direction == Direction.DOWN
@@ -3402,6 +3469,7 @@ def judge_one_segment_offline(
             if candidate_t_not_before is not None
             else None
         ),
+        preserve_gap_anchor,
     )
     return restore_segment_result_from_price_mirror(canonical_result)
 
@@ -3473,7 +3541,7 @@ def apply_chain_confirmation_floor(
         label="chain_confirmation_not_before_previous_segment",
     )
     adjusted_proof = dict(result.proof)
-    adjusted_proof["intrinsic_segment_confirmed_at"] = intrinsic_confirmed_at
+    adjusted_proof.setdefault("intrinsic_segment_confirmed_at", intrinsic_confirmed_at)
     adjusted_proof["chain_confirmation_floor"] = previous_confirmed_at
     return replace(
         result,
@@ -3655,6 +3723,43 @@ def _try_long_stall_recovery(pens, start_pos, direction, floor, effective_floor,
     return None
 
 
+def _preserve_gap_anchor(first: Pen, previous: SegmentResult) -> bool:
+    """首笔同向大跳空只保护标准 A。40% 取自历史对照，不构成单笔成段条件。"""
+    limit = 0.4 * abs(previous.endpoint.price - previous.start.price)
+    return any(
+        (bar.low - prior.high if first.direction == Direction.UP else prior.low - bar.high)
+        > limit + EPS
+        for prior, bar in zip(first.price_bars, first.price_bars[1:])
+    )
+
+
+def _judge_chain_leg(pens, start_pos, direction, floor, preserve_gap_anchor):
+    """只约束最外层普通段。越过起点时，已确认的标准结果优先。"""
+    standard = judge_one_segment_offline(pens, start_pos, direction, floor, preserve_gap_anchor)
+    if not preserve_gap_anchor:
+        return standard
+    origin = pens[start_pos].start
+    reverse = opposite_direction(direction)
+    release = next((
+        pens[i].end for i in range(start_pos + 3, len(pens), 2)
+        if has_strict_segment_price_direction(reverse, origin, pens[i-2].end)
+        and has_strict_segment_price_direction(reverse, origin, pens[i-1].end)
+        and has_strict_segment_price_direction(reverse, pens[i-2].end, pens[i].end)
+    ), None)
+    if release is None or (standard.confirmed_at and standard.confirmed_at.order <= release.order):
+        return standard
+    local = judge_one_segment_offline(pens, start_pos, direction, floor)
+    if not local.confirmed_at or (standard.confirmed_at and
+                                  standard.confirmed_at.order <= local.confirmed_at.order):
+        return standard
+    if local.confirmed_at.order >= release.order:
+        return local
+    return replace(local, confirmed_at=release,
+                   proof={**local.proof, "intrinsic_segment_confirmed_at": local.confirmed_at,
+                          "gap_anchor_released_at": release},
+                   trace=local.trace + [f"反向笔越过起点，局部 A 最早在 order={release.order} 生效"])
+
+
 def _judge_recovery_chain(pens, start_pos, initial_direction, policy):
     working = tuple(pens)
     confirmed = []
@@ -3662,13 +3767,14 @@ def _judge_recovery_chain(pens, start_pos, initial_direction, policy):
     direction = initial_direction
     while True:
         bounded = tuple(replace(p, position=i) for i, p in enumerate(working[start_pos:start_pos + policy.length]))
-        quick = judge_one_segment_offline(bounded, 0, direction, floor)
+        protect = bool(confirmed) and _preserve_gap_anchor(working[start_pos], confirmed[-1])
+        quick = _judge_chain_leg(bounded, 0, direction, floor, protect)
         if quick.status == SegmentStatus.CONFIRMED:
             normal = replace(quick, included_pen_positions=tuple(start_pos + k for k in quick.included_pen_positions))
             recovered = None
             normal = replace(normal, recovery_diagnostic="原规则已先取得确认")
         else:
-            normal = judge_one_segment_offline(working, start_pos, direction, floor)
+            normal = _judge_chain_leg(working, start_pos, direction, floor, protect)
             diagnostic = []
             recovered = _try_long_stall_recovery(working, start_pos, direction, floor, previous, policy, normal, diagnostic)
             normal = replace(normal, recovery_diagnostic=diagnostic[-1])
@@ -3732,11 +3838,12 @@ def judge_alternating_segments_offline(
     previous_confirmed_at: Optional[Point] = None
 
     while True:
-        current_result = judge_one_segment_offline(
+        current_result = _judge_chain_leg(
             working_pens,
             current_start_pos,
             current_direction,
             current_t_not_before,
+            bool(confirmed) and _preserve_gap_anchor(working_pens[current_start_pos], confirmed[-1]),
         )
         assert current_result.direction == current_direction
         assert points_equal(current_result.start, current_start)
@@ -4697,9 +4804,9 @@ def _check_left_a_scope_rules() -> None:
         (not_broken, 2, 110, (3,), "nearest"),
         (t_equal, 2, 100, (3,), "nearest"),
         (middle_equal, 2, 110, (1, 3), "nearest"),
-        (middle_higher, 3, 110, (5,), "nearest"),
+        (middle_higher, 3, 110, None, "below_established_peak"),
         (contained_left, 3, 12, (1, 3, 5), "nearest"),
-        (unavailable, 2, 11, None, "nearest_above_T"),
+        (unavailable, 2, 11, None, "below_established_peak"),
         (right_gap, 2, 110, (1,), "no_new_high_special"),
         (trend_shared, 3, 110, (1,), "no_new_high_special"),
     )
@@ -4754,8 +4861,13 @@ def _check_left_a_scope_rules() -> None:
     assert gap_candidate.B.source_pen_positions == (5, 7)
     assert interval_gap(gap_candidate.A, gap_candidate.B)
     gap_decision = judge_one_candidate(gap_candidate, right_gap[0].start, right_gap)
-    assert gap_decision.status == CandidateStatus.PENDING
-    assert "A/B 有特征序列缺口，进入第二种情况" in gap_decision.trace
+    assert gap_decision.status == CandidateStatus.CONFIRMED
+    assert gap_decision.proof["crossed_first"]
+    assert gap_decision.confirmed_at == gap_candidate.available_at
+    shallow = _pens_from_pivot_prices([0, 100, 80, 95, 75, 110, 98, 108, 102, 104, 100])
+    raw, down = collect_primary_down_features(shallow, 0)
+    assert judge_one_candidate(build_candidate_at_boundary(raw, down, 2),
+                               shallow[0].start, shallow).status == CandidateStatus.PENDING
     assert gap_decision.proof["ordinary_branch_locked_at"] == gap_candidate.available_at
 
     trend_attempt = next(attempt for attempt in find_hypothetical_turn_attempts(trend_shared[:11], 0)
@@ -4812,7 +4924,7 @@ def _check_ordinary_candidate_rules() -> None:
         and almost_equal(attempt.turn.endpoint.order, 5.0)
     )
     assert a_above_t_attempt.turn.A is None
-    assert a_above_t_attempt.turn.a_selection_reason == "nearest_above_T"
+    assert a_above_t_attempt.turn.a_selection_reason == "below_established_peak"
     assert a_above_t_attempt.primary_top is None
 
     # 若全部左侧标准元素都高于 T，本候选没有 A，但 T 仍必须出现在候选
@@ -5216,7 +5328,7 @@ def _check_ordinary_candidate_rules() -> None:
 
     # 若后来原始向上笔的起点严格高于固定 U.start，且低低标准化后
     # 成为独立 C2，则 C2.low>B*.low 和 C2.high>B*.high 同时自动成立，
-    # 立即用完整底分型确认旧 T。即使最初 U 创了新高，也不延续到 U。
+    # 但其高点未超过原始 U，须继续等待抬高或先跌破 U.start。
     innovation_wait_confirm_pens = _pens_from_pivot_prices(
         [0, 5, 2, 10, 6, 8, 4, 7, 3, 11, 4, 8]
     )
@@ -5228,6 +5340,17 @@ def _check_ordinary_candidate_rules() -> None:
         innovation_wait_confirm_candidate,
         innovation_wait_confirm_pens,
     )
+    assert innovation_wait_confirmation.status == CandidateStatus.PENDING
+    assert "contained_right" in innovation_wait_confirmation.proof
+    for tail, expected in (([5, 9], CandidateStatus.CONFIRMED),
+                           ([2, 9], CandidateStatus.REJECTED)):
+        more = _pens_from_pivot_prices([0, 5, 2, 10, 6, 8, 4, 7, 3, 11, 4, 8] + tail)
+        checked = judge_secondary_sequence(innovation_wait_confirm_candidate, more)
+        assert checked.status == expected and checked.confirmed_at == more[-1].end
+        if expected == CandidateStatus.REJECTED:
+            assert checked.successor_candidate_t.order == more[8].end.order
+        else:
+            innovation_wait_confirmation = checked
     assert innovation_wait_confirmation.status == CandidateStatus.CONFIRMED
     assert innovation_wait_confirmation.successor_candidate_t is None
     assert (
@@ -5533,7 +5656,7 @@ def _check_trend_a_entry_and_next_segment_floor() -> None:
         if almost_equal(attempt.turn.endpoint.price, 7.0)
     )
     assert trend_a_without_strict_pre_t_attempt.turn.A is None
-    assert trend_a_without_strict_pre_t_attempt.turn.a_selection_reason == "nearest_above_T"
+    assert trend_a_without_strict_pre_t_attempt.turn.a_selection_reason == "below_established_peak"
     assert find_trend_a_pattern(
         trend_a_without_strict_pre_t_attempt.turn,
         trend_a_without_strict_pre_t_seed,
@@ -6104,7 +6227,7 @@ def _check_mirror_and_alternating_chain() -> None:
     assert down_special_chain.next_segment_t_not_before is not None
     assert down_special_chain.next_segment_t_not_before.order == 8.0
 
-    # 链级时钟反例：首段第二种情况到 order=15 才确认；随后几段若
+    # 链级时钟对比。调整起点后的首段到 order=15 才确认，随后几段若
     # 单独回看，固有证据分别早在 order=9、12 出现。连续链不能把这些
     # 后段输出到前段确认之前，必须把它们的对外确认时点抬到 15，同时
     # 保留原固有证据供审计。端点和分支均不得改变。
@@ -6122,6 +6245,12 @@ def _check_mirror_and_alternating_chain() -> None:
         chain_clock_start.direction,
     )
     assert len(chain_clock.confirmed_segments) >= 4
+    # C 已越过旧起点时，第二种情况可在第 6 笔成立。
+    assert [s.confirmed_at.order for s in chain_clock.confirmed_segments[:4]] == [6, 9, 12, 15]
+    assert chain_clock.confirmed_segments[0].proof["canonical_mirror_proof"]["crossed_start"]
+    # 仅把旧起点移至 C 之外，保留原来的确认时钟回归。
+    delayed = _pens_from_pivot_prices([4] + [p.end.price for p in chain_clock_pens])
+    chain_clock = judge_alternating_segments_offline(delayed, 0, Direction.DOWN)
     assert [
         segment.confirmed_at.order
         for segment in chain_clock.confirmed_segments[:4]
@@ -6201,13 +6330,16 @@ def _check_trend_a_pre_turn_scope() -> None:
     three_eps_high = _pens_from_pivot_prices([0, 10, 2, 10 + 0.5 * EPS, 0, 4, 2, 5])
     for pens, t_order, allowed in (
         (three_bad, 3, False), (only_T_breaks, 5, True),
-        (earlier_break, 7, True), (tail_local_only, 9, True),
+        (earlier_break, 7, False), (tail_local_only, 9, True),
         (middle_only, 13, True), (equal_local_low, 7, True), (no_either_path, 7, False),
         (eps_local_low, 7, True), (three_equal_low, 3, False), (three_eps_high, 3, False),
     ):
         attempt = next(a for a in find_hypothetical_turn_attempts(pens, 0)
                        if a.turn.endpoint.order == t_order)
-        assert attempt.turn.A is not None
+        if pens is earlier_break:
+            assert attempt.turn.A is None and attempt.turn.a_selection_reason == "below_established_peak"
+        else:
+            assert attempt.turn.A is not None
         pattern = find_trend_a_pattern(attempt.turn, pens)
         assert (pattern is not None) == allowed
         for length in range(t_order + 1, len(pens) + 1):
@@ -6247,12 +6379,36 @@ def _check_trend_a_pre_turn_scope() -> None:
     assert find_trend_a_pattern(turn, previous_segment) is None
 
 
+def _check_local_a_and_gap_release() -> None:
+    local = _pens_from_pivot_prices([0, 12, 2, 8, 4, 10, 3, 7, 1, 6, -1, -0.5, -2])
+    bottom = _pens_from_pivot_prices([0, 5, 2, 20, 16, 17, 12, 19, 10, 18, 11, 21])
+    for direction in (Direction.UP, Direction.DOWN):
+        def orient(pens):
+            return pens if direction == Direction.UP else [mirror_pen(p) for p in pens]
+
+        pens = orient(local)
+        assert _judge_chain_leg(pens[:-1], 0, direction, None, True).status == SegmentStatus.PENDING
+        result = _judge_chain_leg(pens, 0, direction, None, True)
+        assert result.endpoint.order == 5 and result.confirmed_at.order == 12
+        assert result.proof["intrinsic_segment_confirmed_at"].order == 8
+        assert not _preserve_gap_anchor(pens[0], result)
+        for width, allowed in ((4, False), (4 + 2 * EPS, True)):
+            first = replace(local[0], price_bars=(PriceBar(0, 1, 0), PriceBar(1, 12, 1 + width)))
+            assert _preserve_gap_anchor(orient([first])[0], result) == allowed
+        raw = orient(bottom)
+        assert judge_one_segment_offline(raw[:-1], 0, direction).status == SegmentStatus.PENDING
+        result = judge_one_segment_offline(raw, 0, direction)
+        assert result.proof.get("canonical_mirror_proof", result.proof)["secondary_raw_bottom"]
+        assert result.endpoint.order == 3 and result.confirmed_at.order == 11
+
+
 def run_grouped_self_checks() -> None:
     """按规则模块运行全部合成回归，失败时可直接定位到对应分组。"""
 
     _check_trend_a_pre_turn_scope()
     _check_geometry_and_feature_sequences()
     _check_left_a_scope_rules()
+    _check_local_a_and_gap_release()
     _check_ordinary_candidate_rules()
     _check_trend_a_entry_and_next_segment_floor()
     _check_trend_a_nested_reactions()

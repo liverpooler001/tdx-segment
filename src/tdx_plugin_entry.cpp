@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <vector>
 #include <type_traits>
 
 namespace {
@@ -56,11 +60,75 @@ void CalcInterfaceProbeV1(
         data_len, output, endpoint_markers, highs, lows);
 }
 
+// Only bars through the last nonzero marker can be read by a pen.
+// Keep one bounded, owned entry per DLL. No symbol, pointer or hash is
+// assumed to identify a series. Contention falls back to full evaluation.
+class LastSegmentPrefix {
+    std::mutex mutex_;
+    std::vector<float> data_;
+    int count_ = 0;
+public:
+    bool TryRead(int n, float* out, const float* m, const float* h, const float* l) noexcept {
+        try {
+            std::unique_lock<std::mutex> guard(mutex_, std::try_to_lock);
+            if (!guard || !count_ || count_ > n) return false;
+            const auto bytes = sizeof(float) * count_;
+            const float* p = data_.data();
+            if (std::memcmp(m, p, bytes) || std::memcmp(h, p + count_, bytes)
+                || std::memcmp(l, p + 2 * count_, bytes)) return false;
+            for (int i = count_; i < n; ++i) {
+                if (m[i] != 0 || !std::isfinite(h[i]) || !std::isfinite(l[i]) || h[i] < l[i])
+                    return false;
+            }
+            std::memcpy(out, p + 3 * count_, bytes);
+            std::fill(out + count_, out + n, 0.0F);
+            return true;
+        } catch (...) { return false; }
+    }
+
+    void Store(int n, const float* events, const float* m, const float* h, const float* l) noexcept {
+        while (n && m[n-1] == 0) --n;
+        if (!n) return;
+        try {
+            std::unique_lock<std::mutex> guard(mutex_, std::try_to_lock);
+            if (!guard) return;
+            if (data_.size() < 4U * n) data_.resize(4U * n);
+            const auto bytes = sizeof(float) * n;
+            float* p = data_.data();
+            std::memcpy(p, m, bytes);
+            std::memcpy(p + n, h, bytes);
+            std::memcpy(p + 2*n, l, bytes);
+            std::memcpy(p + 3*n, events, bytes);
+            count_ = n;
+        } catch (...) { /* caching is optional even under memory pressure */ }
+    }
+};
+
 void CalcSegmentEventsV1(
     int data_len, float* output, float* endpoint_markers, float* highs, float* lows
 ) noexcept {
-    InvokeCalculation(tdx_segment::CalculateSegmentEventsV1, tdx_segment::SegmentInputError,
-        data_len, output, endpoint_markers, highs, lows);
+    if (data_len <= 0 || !output) return;
+    if (!endpoint_markers || !highs || !lows || data_len > 16384) {
+        InvokeCalculation(tdx_segment::CalculateSegmentEventsV1, tdx_segment::SegmentInputError,
+            data_len, output, endpoint_markers, highs, lows);
+        return;
+    }
+    try {
+        static LastSegmentPrefix cache;
+        if (cache.TryRead(data_len, output, endpoint_markers, highs, lows)) return;
+        const auto result = tdx_segment::CalculateSegmentEventsV1(
+            {data_len, endpoint_markers, highs, lows});
+        if (result.event_mask.size() != static_cast<std::size_t>(data_len)) {
+            WriteAtomicError(data_len, output, tdx_segment::SegmentInputError);
+            return;
+        }
+        if (result.event_mask.back() < tdx_segment::SegmentInputError) {
+            cache.Store(data_len, result.event_mask.data(), endpoint_markers, highs, lows);
+        }
+        std::copy(result.event_mask.begin(), result.event_mask.end(), output);
+    } catch (...) {
+        WriteAtomicError(data_len, output, tdx_segment::SegmentInputError);
+    }
 }
 
 void CalcSegmentEventsV2(

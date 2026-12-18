@@ -65,7 +65,13 @@ int main() {
     higher_middle.Append(Raw(80, 100, 1));
     higher_middle.Append(Raw(85, 115, 3));
     higher_middle.Append(Raw(75, 95, 5));
-    CheckSelection(higher_middle, 110, 98, 5, 75, 95);
+    assert(higher_middle.CurrentA(110, Reverse(110, 98)) == nullptr);
+    PrimaryLeftPrefix local;
+    local.Append(Raw(2, 12, 1));
+    local.Append(Raw(4, 8, 3));
+    CheckSelection(local, 10, 3, 3, 4, 8);
+    assert(local.CurrentA(10, Reverse(10, 3), true) == nullptr);
+    assert(local.CurrentA(8, Reverse(8, 3)) == nullptr);
 
     PrimaryLeftPrefix unavailable;
     unavailable.Append(Raw(2, 10, 1));
